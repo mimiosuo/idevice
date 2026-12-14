@@ -361,6 +361,7 @@ pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let ch = make_handshake(HS_CLIENT_HELLO, &ch_body);
     transcript.extend_from_slice(&ch);
     stream.write_all(&make_record(CT_HANDSHAKE, &ch)).await?;
+    stream.flush().await?;
     debug!("Sent ClientHello");
 
     // 2. Read ServerHello, optional ServerKeyExchange (PSK hint), ServerHelloDone
@@ -661,12 +662,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
         // Flush any pending partial write first
         while !this.write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                }
                 Poll::Ready(Ok(n)) => {
                     this.write_buf.drain(..n);
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
+        }
+
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
         }
 
         // Clamp to TLS max record size to avoid oversized records
@@ -678,6 +686,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
         this.write_seq += 1;
 
         match Pin::new(&mut this.inner).poll_write(cx, &record) {
+            Poll::Ready(Ok(0)) => {
+                this.write_seq -= 1;
+                Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()))
+            }
             Poll::Ready(Ok(written)) => {
                 if written < record.len() {
                     // Buffer the unsent remainder
@@ -690,9 +702,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
                 Poll::Ready(Err(e))
             }
             Poll::Pending => {
-                // Buffer the entire record for later flush
+                // We own the plaintext now. Reporting Pending would cause
+                // the caller to submit the same plaintext again.
                 this.write_buf = record;
-                Poll::Pending
+                Poll::Ready(Ok(chunk.len()))
             }
         }
     }
@@ -703,6 +716,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
         // Flush buffered write data first
         while !this.write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                }
                 Poll::Ready(Ok(n)) => {
                     this.write_buf.drain(..n);
                 }
@@ -714,7 +730,155 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod transport_write_tests {
+    use super::*;
+    use std::io;
+    use std::task::Waker;
+
+    #[derive(Default)]
+    struct Sink {
+        bytes: Vec<u8>,
+        pending: bool,
+        limit: usize,
+        shutdown: bool,
+    }
+
+    impl AsyncRead for Sink {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Sink {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.pending {
+                self.pending = false;
+                return Poll::Pending;
+            }
+            let n = data.len().min(self.limit);
+            self.bytes.extend_from_slice(&data[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shutdown = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn stream(pending: bool, limit: usize) -> TlsPskStream<Sink> {
+        TlsPskStream {
+            inner: Sink {
+                pending,
+                limit,
+                ..Default::default()
+            },
+            keys: derive_key_block(&[7; 48], &[1; 32], &[2; 32], CipherSuite::Aes256CbcSha384),
+            write_seq: 0,
+            read_seq: 0,
+            read_buf: Vec::new(),
+            pending_record: Vec::new(),
+            pending_record_total: 0,
+            write_buf: Vec::new(),
+        }
+    }
+
+    fn verify_records(s: &TlsPskStream<Sink>, expected: &[&[u8]]) {
+        let mut bytes = s.inner.bytes.as_slice();
+        for (seq, plaintext) in expected.iter().enumerate() {
+            assert!(bytes.len() >= 5);
+            let len = u16::from_be_bytes([bytes[3], bytes[4]]) as usize;
+            assert_eq!(
+                decrypt_record(
+                    &s.keys,
+                    false,
+                    seq as u64,
+                    CT_APPLICATION_DATA,
+                    &bytes[5..5 + len]
+                )
+                .unwrap(),
+                *plaintext
+            );
+            bytes = &bytes[5 + len..];
+        }
+        assert!(bytes.is_empty(), "unexpected duplicate record");
+    }
+
+    #[test]
+    fn pending_record_is_accepted_exactly_once() {
+        let mut s = stream(true, 3);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut s).poll_write(&mut cx, b"one"),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(matches!(
+            Pin::new(&mut s).poll_write(&mut cx, b"two"),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(matches!(
+            Pin::new(&mut s).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        verify_records(&s, &[b"one", b"two"]);
+        assert_eq!(s.write_seq, 2);
+    }
+
+    #[test]
+    fn partial_record_is_drained_on_shutdown() {
+        let mut s = stream(false, 3);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut s).poll_write(&mut cx, b"packet"),
+            Poll::Ready(Ok(6))
+        ));
+        assert_eq!(s.inner.bytes.len(), 3);
+        s.inner.pending = true;
+        assert!(matches!(
+            Pin::new(&mut s).poll_shutdown(&mut cx),
+            Poll::Pending
+        ));
+        assert!(!s.inner.shutdown);
+        assert!(matches!(
+            Pin::new(&mut s).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(s.inner.shutdown);
+        verify_records(&s, &[b"packet"]);
+    }
+
+    #[test]
+    fn zero_write_errors_and_empty_write_does_not_make_record() {
+        let mut s = stream(false, 0);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut s).poll_write(&mut cx, b""),
+            Poll::Ready(Ok(0))
+        ));
+        assert_eq!(s.write_seq, 0);
+        assert!(
+            matches!(Pin::new(&mut s).poll_write(&mut cx, b"packet"), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WriteZero)
+        );
+        assert_eq!(s.write_seq, 0);
+        assert!(s.inner.bytes.is_empty());
     }
 }
