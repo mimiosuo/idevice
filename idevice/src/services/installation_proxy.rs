@@ -3,12 +3,30 @@
 //! Provides functionality for interacting with the installation_proxy service on iOS devices,
 //! which allows querying and managing installed applications.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use plist::Dictionary;
 use tracing::warn;
 
-use crate::{Idevice, IdeviceError, IdeviceService, obf};
+use crate::{Idevice, IdeviceError, IdeviceService, obf, time::timeout};
+
+// Native deadlines deliberately expire before the Swift caller's 300s watchdog.
+const INSTALL_DEADLINES: InstallDeadlines = InstallDeadlines {
+    command: Duration::from_secs(20),
+    response: Duration::from_secs(60),
+    total: Duration::from_secs(240),
+};
+
+#[derive(Clone, Copy)]
+struct InstallDeadlines {
+    command: Duration,
+    response: Duration,
+    total: Duration,
+}
+
+fn unknown_outcome(reason: impl Into<String>) -> IdeviceError {
+    InstallationProxyError::InstallOutcomeUnknown(reason.into()).into()
+}
 
 /// Errors specific to installation proxy operations
 #[derive(thiserror::Error, Debug)]
@@ -18,6 +36,8 @@ pub enum InstallationProxyError {
     OperationFailed(String),
     #[error("malformed package archive: {0}")]
     MalformedPackageArchive(#[from] async_zip::error::ZipError),
+    #[error("installation outcome unknown: {0}; check installed state before retrying")]
+    InstallOutcomeUnknown(String),
 }
 
 impl InstallationProxyError {
@@ -25,6 +45,7 @@ impl InstallationProxyError {
         match self {
             Self::OperationFailed(_) => 1,
             Self::MalformedPackageArchive(_) => 2,
+            Self::InstallOutcomeUnknown(_) => 3,
         }
     }
 }
@@ -167,18 +188,105 @@ impl InstallationProxyClient {
         Fut: std::future::Future<Output = ()>,
         S: Clone,
     {
-        let package_path = package_path.into();
-        let options = options.unwrap_or(plist::Value::Dictionary(Dictionary::new()));
+        self.install_with_deadlines(
+            package_path.into(),
+            options,
+            callback,
+            state,
+            INSTALL_DEADLINES,
+        )
+        .await
+    }
 
+    async fn install_with_deadlines<Fut, S>(
+        &mut self,
+        package_path: String,
+        options: Option<plist::Value>,
+        callback: impl Fn((u64, S)) -> Fut,
+        state: S,
+        deadlines: InstallDeadlines,
+    ) -> Result<(), IdeviceError>
+    where
+        Fut: std::future::Future<Output = ()>,
+        S: Clone,
+    {
+        let options = options.unwrap_or(plist::Value::Dictionary(Dictionary::new()));
         let command = crate::plist!({
             "Command": "Install",
             "ClientOptions": options,
             "PackagePath": package_path,
         });
 
-        self.idevice.send_plist(command).await?;
+        let result = timeout(deadlines.total, async {
+            tracing::info!("installation proxy: writing install request");
+            timeout(deadlines.command, self.idevice.send_plist(command))
+                .await
+                .map_err(|_| unknown_outcome("install request write deadline exceeded"))?
+                .map_err(|e| unknown_outcome(format!("install request write failed: {e}")))?;
+            tracing::info!("installation proxy: install request written; awaiting status");
 
-        self.watch_completion(callback, state).await
+            loop {
+                // read_exact is not cancellation-safe. If a timeout or transport
+                // failure occurs, discard the entire stream instead of resuming
+                // a partially consumed length-prefixed plist.
+                let value = timeout(deadlines.response, self.idevice.read_plist_value())
+                    .await
+                    .map_err(|_| {
+                        unknown_outcome(
+                            "no complete installation status response before inactivity deadline",
+                        )
+                    })?
+                    .map_err(|e| {
+                        unknown_outcome(format!("installation status read failed: {e}"))
+                    })?;
+                let response = value
+                    .as_dictionary()
+                    .ok_or_else(|| unknown_outcome("installation status was not a dictionary"))?;
+                if let Some(error) = response.get("Error") {
+                    let description = response
+                        .get("ErrorDescription")
+                        .and_then(|v| v.as_string())
+                        .or_else(|| response.get("ErrorString").and_then(|v| v.as_string()))
+                        .or_else(|| error.as_string())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{error:?}"));
+                    return Err(InstallationProxyError::OperationFailed(description).into());
+                }
+                if let Some(description) =
+                    response.get("ErrorDescription").and_then(|v| v.as_string())
+                {
+                    return Err(
+                        InstallationProxyError::OperationFailed(description.to_owned()).into(),
+                    );
+                }
+                let status = response.get("Status").and_then(|v| v.as_string());
+                let percent = response
+                    .get("PercentComplete")
+                    .and_then(|v| v.as_unsigned_integer());
+                // Do not log arbitrary status plist contents or paths.
+                tracing::info!(
+                    complete = status == Some("Complete"),
+                    ?percent,
+                    "installation proxy: status received"
+                );
+                if let Some(percent) = percent {
+                    callback((percent, state.clone())).await;
+                }
+                if status == Some("Complete") {
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err(unknown_outcome("overall installation deadline exceeded")));
+
+        if result.is_err() {
+            // The client must not be used again after a failed/ambiguous install.
+            // Dropping this service stream does not cancel an install on iOS.
+            drop(self.idevice.socket.take());
+            tracing::warn!("installation proxy: failed; service stream discarded");
+        }
+        result
     }
 
     /// Upgrades an existing application on the device
@@ -453,5 +561,165 @@ impl crate::RsdService for InstallationProxyClient {
         let mut idevice = crate::Idevice::new(stream, "");
         idevice.rsd_checkin().await?;
         Ok(Self::new(idevice))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod install_deadline_tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    fn limits() -> InstallDeadlines {
+        InstallDeadlines {
+            command: Duration::from_millis(100),
+            response: Duration::from_millis(100),
+            total: Duration::from_millis(350),
+        }
+    }
+
+    fn pair(capacity: usize) -> (InstallationProxyClient, Idevice) {
+        let (client, server) = duplex(capacity);
+        (
+            InstallationProxyClient::new(Idevice::new(Box::new(client), "")),
+            Idevice::new(Box::new(server), ""),
+        )
+    }
+
+    async fn install(client: &mut InstallationProxyClient) -> Result<(), IdeviceError> {
+        client
+            .install_with_deadlines("fixture.ipa".into(), None, |_| async {}, (), limits())
+            .await
+    }
+
+    fn assert_unknown(
+        result: Result<(), IdeviceError>,
+        client: &InstallationProxyClient,
+        stage: &str,
+    ) {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                IdeviceError::InstallationProxy(InstallationProxyError::InstallOutcomeUnknown(_))
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains(stage), "{error}");
+        assert!(client.idevice.socket.is_none());
+    }
+
+    #[tokio::test]
+    async fn complete_and_progress() {
+        let (mut client, mut server) = pair(8192);
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let peer = async {
+            let req = server.read_plist().await.unwrap();
+            assert_eq!(
+                req.get("Command").and_then(|v| v.as_string()),
+                Some("Install")
+            );
+            server
+                .send_plist(crate::plist!({"Status":"Installing", "PercentComplete":42}))
+                .await
+                .unwrap();
+            server
+                .send_plist(crate::plist!({"Status":"Complete", "PercentComplete":100}))
+                .await
+                .unwrap();
+        };
+        let (result, _) = tokio::join!(
+            client.install_with_deadlines(
+                "fixture.ipa".into(),
+                None,
+                |(p, state): (u64, std::sync::Arc<std::sync::Mutex<Vec<u64>>>)| async move {
+                    state.lock().unwrap().push(p);
+                },
+                received.clone(),
+                limits()
+            ),
+            peer
+        );
+        result.unwrap();
+        assert_eq!(*received.lock().unwrap(), vec![42, 100]);
+    }
+
+    #[tokio::test]
+    async fn blocked_command_write_discards_stream() {
+        let (mut client, _server) = pair(1);
+        let result = install(&mut client).await;
+        assert_unknown(result, &client, "write deadline");
+    }
+
+    #[tokio::test]
+    async fn no_first_status_discards_stream() {
+        let (mut client, mut server) = pair(8192);
+        let (result, _) = tokio::join!(install(&mut client), async {
+            server.read_plist().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        });
+        assert_unknown(result, &client, "inactivity deadline");
+    }
+
+    #[tokio::test]
+    async fn status_then_silence_discards_stream() {
+        let (mut client, mut server) = pair(8192);
+        let (result, _) = tokio::join!(install(&mut client), async {
+            server.read_plist().await.unwrap();
+            server
+                .send_plist(crate::plist!({"Status":"Installing", "PercentComplete":42}))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        });
+        assert_unknown(result, &client, "inactivity deadline");
+    }
+
+    #[tokio::test]
+    async fn continuous_nonterminal_status_cannot_extend_total_deadline() {
+        let (mut client, mut server) = pair(8192);
+        let (result, _) = tokio::join!(install(&mut client), async {
+            server.read_plist().await.unwrap();
+            for _ in 0..15 {
+                if server
+                    .send_plist(crate::plist!({"Status":"Installing", "PercentComplete":42}))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(35)).await;
+            }
+        });
+        assert_unknown(result, &client, "overall installation deadline");
+    }
+
+    #[tokio::test]
+    async fn explicit_device_failure_is_not_an_unknown_outcome() {
+        let (mut client, mut server) = pair(8192);
+        let (result, _) = tokio::join!(install(&mut client), async {
+            server.read_plist().await.unwrap();
+            server.send_plist(crate::plist!({"Error":"FixtureError", "ErrorDescription":"synthetic rejection"})).await.unwrap();
+        });
+        assert!(matches!(
+            result,
+            Err(IdeviceError::InstallationProxy(
+                InstallationProxyError::OperationFailed(_)
+            ))
+        ));
+        assert!(client.idevice.socket.is_none());
+    }
+
+    #[tokio::test]
+    async fn partial_response_is_not_reused() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = pair(8192);
+        let (result, _) = tokio::join!(install(&mut client), async {
+            server.read_plist().await.unwrap();
+            let socket = server.socket.as_mut().unwrap();
+            socket.write_all(&100u32.to_be_bytes()).await.unwrap();
+            socket.write_all(b"partial").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        });
+        assert_unknown(result, &client, "inactivity deadline");
     }
 }
