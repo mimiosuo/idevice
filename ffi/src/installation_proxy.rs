@@ -42,7 +42,12 @@ pub unsafe extern "C" fn installation_proxy_connect(
 
     let res: Result<InstallationProxyClient, IdeviceError> = run_sync_local(async move {
         let provider_ref: &dyn IdeviceProvider = unsafe { &*(*provider).0 };
-        InstallationProxyClient::connect(provider_ref).await
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            InstallationProxyClient::connect(provider_ref),
+        )
+        .await
+        .map_err(|_| IdeviceError::Timeout)?
     });
 
     match res {
@@ -82,7 +87,12 @@ pub unsafe extern "C" fn installation_proxy_connect_rsd(
     let res: Result<InstallationProxyClient, IdeviceError> = run_sync_local(async move {
         let provider_ref = unsafe { &mut (*provider).0 };
         let handshake_ref = unsafe { &mut (*handshake).0 };
-        InstallationProxyClient::connect_rsd(provider_ref, handshake_ref).await
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            InstallationProxyClient::connect_rsd(provider_ref, handshake_ref),
+        )
+        .await
+        .map_err(|_| IdeviceError::Timeout)?
     });
 
     match res {
